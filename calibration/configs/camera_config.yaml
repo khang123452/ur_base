@@ -1,0 +1,75 @@
+# RealSense Camera Configuration
+
+# Camera Settings
+camera:
+  # RealSense camera serial number (leave empty for auto-detection)
+  serial_number: ""
+  
+  # RGB stream settings
+  rgb:
+    width: 1920
+    height: 1080
+    fps: 30
+    format: "BGR8"
+  
+  # Depth stream settings (if needed for calibration)
+  depth:
+    width: 640
+    height: 480
+    fps: 30
+    format: "Z16"
+
+# Calibration Settings
+calibration:
+  # Checkerboard pattern
+  checkerboard:
+    width: 7    # Number of internal corners (width)
+    height: 10  # Number of internal corners (height)
+    square_size: 0.015  # Size of square in meters (15mm)
+  
+  # Image capture settings
+  capture:
+    num_images: 20
+    delay_between_captures: 2.0  # seconds
+    min_detected_corners: 20     # minimum corners to accept image
+  
+  # Calibration parameters
+  flags:
+    use_intrinsic_guess: false
+    fix_principal_point: false
+    fix_aspect_ratio: false
+    zero_tangent_dist: true
+    fix_k1: false
+    fix_k2: false
+    fix_k3: false
+    fix_k4: false
+    fix_k5: false
+    fix_k6: false
+
+# Processing Settings
+processing:
+  # Image preprocessing
+  preprocessing:
+    denoise: true
+    sharpen: false
+    contrast_enhancement: true
+  
+  # Corner detection
+  corner_detection:
+    win_size: (11, 11)
+    zero_zone: (-1, -1)
+    criteria: "EPS+COUNT"
+    max_count: 30
+    epsilon: 0.001
+
+# Output Settings
+output:
+  # File paths
+  raw_images_dir: "data/raw_images"
+  processed_images_dir: "data/processed_images"
+  results_dir: "results"
+  
+  # Save options
+  save_undistorted_images: true
+  save_calibration_visualization: true
+  save_validation_report: true 
