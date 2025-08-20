@@ -5,14 +5,14 @@
   <cols>3</cols>
   <dt>d</dt>
   <data>
-    1370.5985966776309 0. 962.74444698574064 0. 1365.5183143052989
-    527.37429200928682 0. 0. 1.</data></camera_matrix>
+    1370.5985966534058 0. 962.74444705166593 0. 1365.5183142797009
+    527.37429199423468 0. 0. 1.</data></camera_matrix>
 <dist_coeffs type_id="opencv-matrix">
   <rows>1</rows>
   <cols>5</cols>
   <dt>d</dt>
   <data>
-    0.17168414896900799 -0.54431421848765782 0. 0. 0.52702786690592207</data></dist_coeffs>
+    0.17168414924729811 -0.54431421934618529 0. 0. 0.52702786777574584</data></dist_coeffs>
 <image_size type_id="opencv-matrix">
   <rows>2</rows>
   <cols>1</cols>

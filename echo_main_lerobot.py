@@ -1,16 +1,16 @@
 import numpy as np
-from tqdm import tqdm
+# from tqdm import tqdm  # COMMENTED OUT - No longer used for dataset recording
 import time
 import math  # Added for DH params
 from echo_teleoperation import Echo
 from ur_rtde import UR3Teleop
-from cameras import RealSenseCamera, WebCamera
-from data_utils import DataCollector
+from cameras import RealSenseCamera
+# from data_utils import DataCollector  # COMMENTED OUT - No longer used for dataset recording
 import cv2
 import os
 import json
-from ultralytics import YOLO  # For YOLO robot detection
-import torch
+# from ultralytics import YOLO  # COMMENTED OUT - No longer used for YOLO robot detection
+# import torch  # COMMENTED OUT - No longer used for YOLO
 
 # --- UR3 Denavit-Hartenberg (DH) Parameters ---
 UR3_DH_PARAMS = {
@@ -20,27 +20,30 @@ UR3_DH_PARAMS = {
 }
 
 # --- Camera Intrinsics (from calibration) ---
+# Original calibration: 1920x1080
+# Current usage: 1280x720
+# Scale factors: 1280/1920 = 0.667, 720/1080 = 0.667
 CAMERA_INTRINSICS = {
-    'fx': 1370.598596677631,
-    'fy': 1365.5183143052989,
-    'cx': 962.7444469857406,
-    'cy': 527.3742920092868
+    'fx': 1370.598596677631 * 0.667,  # Scaled for 1280x720
+    'fy': 1365.5183143052989 * 0.667,  # Scaled for 1280x720
+    'cx': 962.7444469857406 * 0.667,   # Scaled for 1280x720
+    'cy': 527.3742920092868 * 0.667    # Scaled for 1280x720
 }
 
 # Camera distortion coefficients
 CAMERA_DIST_COEFFS = np.array([0.171684148969008, -0.5443142184876578, 0.0, 0.0, 0.5270278669059221])
 
 # Camera position and orientation
-CAMERA_POSITION = np.array([0.55, -0.8, 1.0])  # Camera position in meters
-CAMERA_ROTATION_DOWN = -135  # Degrees down from horizontal
+CAMERA_POSITION = np.array([0.51, -0.81, 0.97])  # Camera position in meters (measured)
+CAMERA_ROTATION_DOWN = -145 # Slightly adjusted rotation angle
 
 # --- World Coordinate System ---
 # r1_base is at (0, 0, 0.01), r2_base is at (1.1, 0, 0.01) (all in meters)
 
-# --- Static Robot Base Pixel Coordinates ---
-# Pre-calculated pixel coordinates for robot bases (will be set during initialization)
-R1_BASE_PIXELS = None  # (u, v) coordinates for r1_base
-R2_BASE_PIXELS = None  # (u, v) coordinates for r2_base
+# --- Static Robot Base Pixel Coordinates --- COMMENTED OUT
+# # Pre-calculated pixel coordinates for robot bases (will be set during initialization)
+# R1_BASE_PIXELS = None  # (u, v) coordinates for r1_base
+# R2_BASE_PIXELS = None  # (u, v) coordinates for r2_base
 
 WORLD_TO_CAMERA_MATRIX = None  # Will be calculated during initialization
 
@@ -63,6 +66,7 @@ gripper_config = {
 def forward_kinematics(joint_angles, gripper_position=None, dh_params=UR3_DH_PARAMS):
     """
     Compute forward kinematics for UR3 robot using DH parameters.
+    Similar to visual_ur3.py implementation.
     
     Args:
         joint_angles: Array of 6 joint angles in radians
@@ -72,28 +76,33 @@ def forward_kinematics(joint_angles, gripper_position=None, dh_params=UR3_DH_PAR
     Returns:
         List of 3D positions for each joint in the robot's base frame
     """
-    joint_positions = []
+    # Initialize the transformation matrix as the identity matrix (base frame)
     current_transform = np.eye(4)
     
-    for i in range(6):
+    # Store the coordinates of each joint, starting with the base at (0,0,0)
+    joint_positions = [np.array([0.0, 0.0, 0.0])]  # Start with base position
+    
+    d = dh_params['d']
+    a = dh_params['a']
+    alpha = dh_params['alpha']
+    
+    for i in range(len(joint_angles)):
         theta = joint_angles[i]
-        d = dh_params['d'][i]
-        a = dh_params['a'][i]
-        alpha = dh_params['alpha'][i]
         
         # DH transformation matrix
         cos_theta = np.cos(theta)
         sin_theta = np.sin(theta)
-        cos_alpha = np.cos(alpha)
-        sin_alpha = np.sin(alpha)
+        cos_alpha = np.cos(alpha[i])
+        sin_alpha = np.sin(alpha[i])
         
         transform = np.array([
-            [cos_theta, -sin_theta * cos_alpha, sin_theta * sin_alpha, a * cos_theta],
-            [sin_theta, cos_theta * cos_alpha, -cos_theta * sin_alpha, a * sin_theta],
-            [0, sin_alpha, cos_alpha, d],
+            [cos_theta, -sin_theta * cos_alpha, sin_theta * sin_alpha, a[i] * cos_theta],
+            [sin_theta, cos_theta * cos_alpha, -cos_theta * sin_alpha, a[i] * sin_theta],
+            [0, sin_alpha, cos_alpha, d[i]],
             [0, 0, 0, 1]
         ])
         
+        # Update the cumulative transformation from the base to the current joint
         current_transform = current_transform @ transform
         
         # Extract position of this joint
@@ -103,27 +112,34 @@ def forward_kinematics(joint_angles, gripper_position=None, dh_params=UR3_DH_PAR
     # Add gripper position if provided
     if gripper_position is not None:
         # Robotiq 2F-85 gripper offset from tool flange
-        gripper_offset = np.array([0, 0, 0.085])  # 85mm offset in z-direction
-        gripper_pos = np.array(current_transform[:3, 3], dtype=np.float64) + current_transform[:3, :3] @ gripper_offset
+        # Correct dimensions: ~85mm total length, ~170mm from tool flange
+        gripper_offset = np.array([0, 0, 0.170])  # 170mm offset in z-direction
+        gripper_pos = current_transform[:3, 3] + current_transform[:3, :3] @ gripper_offset
         joint_positions.append(gripper_pos)
         
         # Add gripper finger positions (simplified model)
         if gripper_position > 0:  # If gripper is not fully closed
             # Calculate finger opening based on gripper position (0-255)
-            finger_opening = float((gripper_position / 255.0) * 0.085)  # Max opening 85mm
+            # Fix NumPy deprecation warning by ensuring gripper_position is a scalar
+            if hasattr(gripper_position, '__iter__') or hasattr(gripper_position, 'ndim'):
+                # If it's an array or has ndim, extract the first element
+                gripper_pos_scalar = float(gripper_position[0] if hasattr(gripper_position, '__iter__') else gripper_position.item())
+            else:
+                gripper_pos_scalar = float(gripper_position)
+            finger_opening = float((gripper_pos_scalar / 255.0) * 0.085)  # Max opening 85mm
             finger_offset = float(finger_opening / 2.0)
             
             # Left finger
-            left_finger_pos = gripper_pos + current_transform[:3, :3] @ np.array([-finger_offset, 0, 0.02], dtype=np.float64)
+            left_finger_pos = gripper_pos + current_transform[:3, :3] @ np.array([-finger_offset, 0, 0.02])
             joint_positions.append(left_finger_pos)
             
             # Right finger
-            right_finger_pos = gripper_pos + current_transform[:3, :3] @ np.array([finger_offset, 0, 0.02], dtype=np.float64)
+            right_finger_pos = gripper_pos + current_transform[:3, :3] @ np.array([finger_offset, 0, 0.02])
             joint_positions.append(right_finger_pos)
         else:
             # Gripper closed - fingers at center
-            left_finger_pos = gripper_pos + current_transform[:3, :3] @ np.array([0, 0, 0.02], dtype=np.float64)
-            right_finger_pos = gripper_pos + current_transform[:3, :3] @ np.array([0, 0, 0.02], dtype=np.float64)
+            left_finger_pos = gripper_pos + current_transform[:3, :3] @ np.array([0, 0, 0.02])
+            right_finger_pos = gripper_pos + current_transform[:3, :3] @ np.array([0, 0, 0.02])
             joint_positions.append(left_finger_pos)
             joint_positions.append(right_finger_pos)
     
@@ -157,9 +173,19 @@ def project_to_2d(points_3d, camera_matrix, world_to_camera_matrix, dist_coeffs=
     
     # Apply distortion correction if coefficients are provided
     if dist_coeffs is not None:
-        # For now, skip distortion correction to avoid OpenCV issues
-        # TODO: Implement proper distortion correction when needed
+        # TEMPORARILY DISABLED - distortion correction causing issues
+        # TODO: Fix distortion correction implementation
+        print(f"Distortion correction disabled - using raw projection")
         pass
+        # # Reshape points for OpenCV undistortPoints function
+        # # OpenCV expects points in shape (N, 1, 2) for undistortPoints
+        # points_reshaped = camera_points[:, :2].reshape(-1, 1, 2)
+        # 
+        # # Apply distortion correction using OpenCV
+        # undistorted_points = cv2.undistortPoints(points_reshaped, camera_matrix, dist_coeffs, P=camera_matrix)
+        # 
+        # # Reshape back to (N, 2) format
+        # camera_points[:, :2] = undistorted_points.reshape(-1, 2)
     
     # Project to 2D
     fx, fy = camera_matrix[0, 0], camera_matrix[1, 1]
@@ -169,28 +195,6 @@ def project_to_2d(points_3d, camera_matrix, world_to_camera_matrix, dist_coeffs=
     v = fy * camera_points[:, 1] / camera_points[:, 2] + cy
     
     return np.column_stack([u, v])
-
-def draw_static_robot_bases(frame):
-    """
-    Draw static robot base markers on the frame.
-    
-    Args:
-        frame: OpenCV image frame
-    """
-    if R1_BASE_PIXELS is not None and R2_BASE_PIXELS is not None:
-        # Draw R1 base marker (green circle with transparent center)
-        u1, v1 = int(R1_BASE_PIXELS[0]), int(R1_BASE_PIXELS[1])
-        if 0 <= u1 < frame.shape[1] and 0 <= v1 < frame.shape[0]:
-            cv2.circle(frame, (u1, v1), 15, (0, 255, 0), 3)  # Green circle outline only
-            cv2.circle(frame, (u1, v1), 5, (0, 255, 0), -1)  # Small filled center
-            cv2.putText(frame, "R1_BASE", (u1 + 20, v1), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
-        
-        # Draw R2 base marker (red circle with transparent center)
-        u2, v2 = int(R2_BASE_PIXELS[0]), int(R2_BASE_PIXELS[1])
-        if 0 <= u2 < frame.shape[1] and 0 <= v2 < frame.shape[0]:
-            cv2.circle(frame, (u2, v2), 15, (255, 0, 0), 3)  # Red circle outline only
-            cv2.circle(frame, (u2, v2), 5, (255, 0, 0), -1)  # Small filled center
-            cv2.putText(frame, "R2_BASE", (u2 + 20, v2), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 0, 0), 2)
 
 def draw_robot_skeleton(frame, joint_pixels, robot_name="robot", color=(0, 255, 0), gripper_positions=None, base_pixels=None):
     """
@@ -228,6 +232,16 @@ def draw_robot_skeleton(frame, joint_pixels, robot_name="robot", color=(0, 255, 
         if (0 <= pt1[0] < frame.shape[1] and 0 <= pt1[1] < frame.shape[0] and
             0 <= pt2[0] < frame.shape[1] and 0 <= pt2[1] < frame.shape[0]):
             cv2.line(frame, pt1, pt2, color, 2)
+    
+    # Draw connection from last arm joint to gripper base (if gripper exists)
+    if len(joint_pixels) > 6:
+        last_arm_joint = (int(joint_pixels[5][0]), int(joint_pixels[5][1]))  # Joint 5 (last arm joint)
+        gripper_base = (int(joint_pixels[6][0]), int(joint_pixels[6][1]))    # Joint 6 (gripper base)
+        
+        # Only draw if both points are within frame bounds
+        if (0 <= last_arm_joint[0] < frame.shape[1] and 0 <= last_arm_joint[1] < frame.shape[0] and
+            0 <= gripper_base[0] < frame.shape[1] and 0 <= gripper_base[1] < frame.shape[0]):
+            cv2.line(frame, last_arm_joint, gripper_base, color, 2)  # Use same color as arm
     
     # Draw gripper if available (joints 6, 7, 8)
     if len(joint_pixels) > 6:
@@ -267,71 +281,37 @@ def draw_robot_skeleton(frame, joint_pixels, robot_name="robot", color=(0, 255, 
                     cv2.line(frame, base_pt, left_pt, gripper_color, 2)
                     cv2.line(frame, base_pt, right_pt, gripper_color, 2)
 
-def load_manual_calibration():
-    """
-    Load manually calibrated base pixel coordinates.
-    
-    Returns:
-        dict: Calibration data with R1_BASE_PIXELS and R2_BASE_PIXELS
-    """
-    calibration_file = "calibration/base_pixel_coordinates.json"
-    if os.path.exists(calibration_file):
-        with open(calibration_file, 'r') as f:
-            data = json.load(f)
-        print(f"Loaded manual calibration:")
-        print(f"R1_BASE_PIXELS: {data['R1_BASE_PIXELS']}")
-        print(f"R2_BASE_PIXELS: {data['R2_BASE_PIXELS']}")
-        return data
-    return None
+# COMMENTED OUT - No longer used for manual calibration
+# def load_manual_calibration():
+#     """
+#     Load manually calibrated base pixel coordinates.
+#     
+#     Returns:
+#         dict: Calibration data with R1_BASE_PIXELS and R2_BASE_PIXELS
+#     """
+#     calibration_file = "calibration/base_pixel_coordinates.json"
+#     if os.path.exists(calibration_file):
+#         with open(calibration_file, 'r') as f:
+#             data = json.load(f)
+#         print(f"Loaded manual calibration:")
+#         print(f"R1_BASE_PIXELS: {data['R1_BASE_PIXELS']}")
+#         print(f"R2_BASE_PIXELS: {data['R2_BASE_PIXELS']}")
+#         return data
+#     return None
 
-def setup_yolo_and_calibration(main_camera, yolo_model_path=None):
+def setup_camera_calibration(main_camera):
     """
-    One-time setup for YOLO model and camera calibration.
+    One-time setup for camera calibration.
     
     Args:
         main_camera: Camera object
-        yolo_model_path: Path to YOLO model (if None, use default)
     
     Returns:
-        yolo_model: Loaded YOLO model
         world_to_camera_matrix: 4x4 transformation matrix
     """
-    global WORLD_TO_CAMERA_MATRIX, R1_BASE_PIXELS, R2_BASE_PIXELS
+    global WORLD_TO_CAMERA_MATRIX
     
-    # Load YOLO model (you'll need to train this or use a pre-trained model)
-    if yolo_model_path and os.path.exists(yolo_model_path):
-        yolo_model = YOLO(yolo_model_path)
-    else:
-        # For now, we'll use a placeholder approach
-        # In practice, you'd need a trained YOLO model for r1_base and r2_base detection
-        print("Warning: No YOLO model provided. Using placeholder calibration.")
-        yolo_model = None
-    
-    # Capture initial frames for calibration
-    print("Capturing initial frames for calibration...")
-    frames_for_calibration = []
-    for _ in range(10):
-        frame, depth_frame = main_camera.get_frame(depth=True)
-        if frame is not None:
-            frames_for_calibration.append((frame, depth_frame))
-        time.sleep(0.1)
-    
-    if not frames_for_calibration:
-        print("Error: Could not capture frames for calibration")
-        return None, None
-    
-    # Use the first frame for calibration
-    frame, depth_frame = frames_for_calibration[0]
-    
-    # For now, we'll use a simplified calibration approach
-    # In practice, you'd use YOLO to detect r1_base and r2_base, then use depth data
-    # to calculate their 3D positions in camera coordinates
-    
-    # Placeholder: Assume we know the approximate positions
-    # r1_base at (0, 0, 0.01) in world coordinates (meters)
-    # r2_base at (1.1, 0, 0.01) in world coordinates (meters)
-
-    # Simplified camera matrix (you should use actual camera intrinsics)
+    # Create camera matrix using calibrated intrinsics
     camera_matrix = np.array([
         [CAMERA_INTRINSICS['fx'], 0, CAMERA_INTRINSICS['cx']],
         [0, CAMERA_INTRINSICS['fy'], CAMERA_INTRINSICS['cy']],
@@ -342,7 +322,7 @@ def setup_yolo_and_calibration(main_camera, yolo_model_path=None):
     camera_x, camera_y, camera_z = CAMERA_POSITION
     rotation_rad = math.radians(CAMERA_ROTATION_DOWN)
 
-    # Rotation matrix for 45 degrees down (around X-axis)
+    # Rotation matrix for camera orientation (around X-axis)
     rotation_matrix = np.array([
         [1, 0, 0],
         [0, math.cos(rotation_rad), -math.sin(rotation_rad)],
@@ -358,47 +338,9 @@ def setup_yolo_and_calibration(main_camera, yolo_model_path=None):
     world_to_camera_matrix = np.linalg.inv(world_to_camera_matrix)
 
     WORLD_TO_CAMERA_MATRIX = world_to_camera_matrix
-
-    # Try to load manual calibration first
-    manual_calibration = load_manual_calibration()
-    if manual_calibration:
-        # Use manually calibrated pixel coordinates
-        R1_BASE_PIXELS = np.array(manual_calibration['R1_BASE_PIXELS'])
-        R2_BASE_PIXELS = np.array(manual_calibration['R2_BASE_PIXELS'])
-        print("Using manually calibrated base pixel coordinates.")
-    else:
-        # Calculate static pixel coordinates for robot bases
-        print("No manual calibration found. Calculating static robot base pixel coordinates...")
-        
-        # Robot base positions in world coordinates (meters)
-        r1_base_world = np.array([0, 0, 0.01])  # r1_base at (0, 0, 0.01) m
-        r2_base_world = np.array([1.1, 0, 0.01])  # r2_base at (1.1, 0, 0.01) m
-        
-        # Project robot bases to pixel coordinates
-        r1_base_pixels = project_to_2d(r1_base_world, camera_matrix, world_to_camera_matrix, CAMERA_DIST_COEFFS)
-        r2_base_pixels = project_to_2d(r2_base_world, camera_matrix, world_to_camera_matrix, CAMERA_DIST_COEFFS)
-        
-        # Store static pixel coordinates
-        R1_BASE_PIXELS = r1_base_pixels[0]  # Extract (u, v) from array
-        R2_BASE_PIXELS = r2_base_pixels[0]  # Extract (u, v) from array
-        
-        print(f"Calculated R1 base pixels: ({R1_BASE_PIXELS[0]:.1f}, {R1_BASE_PIXELS[1]:.1f})")
-        print(f"Calculated R2 base pixels: ({R2_BASE_PIXELS[0]:.1f}, {R2_BASE_PIXELS[1]:.1f})")
     
-    # Ensure base pixel coordinates are set (fallback to reasonable defaults if needed)
-    if R1_BASE_PIXELS is None:
-        print("Warning: R1_BASE_PIXELS is None, using default position")
-        R1_BASE_PIXELS = np.array([400, 600])  # Default position for R1
-    
-    if R2_BASE_PIXELS is None:
-        print("Warning: R2_BASE_PIXELS is None, using default position")
-        R2_BASE_PIXELS = np.array([800, 600])  # Default position for R2
-    
-    print(f"Final R1_BASE_PIXELS: {R1_BASE_PIXELS}")
-    print(f"Final R2_BASE_PIXELS: {R2_BASE_PIXELS}")
-    
-    print("Calibration completed.")
-    return yolo_model, world_to_camera_matrix
+    print("Camera calibration completed.")
+    return world_to_camera_matrix
 
 def provide_teleoperation(
     left_arm,
@@ -406,7 +348,7 @@ def provide_teleoperation(
     left_base_pose,
     right_base_pose,
     data_from_echo,
-    data_collector=None,
+    data_collector=None,  # COMMENTED OUT - No longer used for dataset recording
     main_camera=None,
     wrist_camera=None,
 ):
@@ -436,35 +378,37 @@ def provide_teleoperation(
             joints_positions=right_arm_new_position,
             gripper_position=right_gripper_position,
         )
-    if data_collector is not None:
-        data_collector.add_sample(
-            left_arm,
-            right_arm,
-            left_arm_new_position,
-            right_arm_new_position,
-            left_gripper_position,
-            right_gripper_position,
-            main_camera,
-        )
+    # COMMENTED OUT - No longer collecting dataset
+    # if data_collector is not None:
+    #     data_collector.add_sample(
+    #         left_arm,
+    #         right_arm,
+    #         left_arm_new_position,
+    #         right_arm_new_position,
+    #         left_gripper_position,
+    #         right_gripper_position,
+    #         main_camera,
+    #     )
 
-def save_lerobot_episode(episode_dir, frames, actions, observations, fps=30):
-    os.makedirs(episode_dir, exist_ok=True)
-    # Save video (no cropping, save full frames)
-    if frames:
-        h, w, _ = frames[0].shape
-        video_path = os.path.join(episode_dir, "rgb.mp4")
-        out = cv2.VideoWriter(video_path, cv2.VideoWriter_fourcc(*'mp4v'), fps, (w, h))
-        for frame in frames:
-            # Ensure frame is not cropped or resized
-            if frame.shape[0] == h and frame.shape[1] == w:
-                out.write(frame)
-            else:
-                # If frame size changes, resize to original (should not happen)
-                out.write(cv2.resize(frame, (w, h)))
-        out.release()
-    # Save actions and observations as npz (lerobot format)
-    np.savez(os.path.join(episode_dir, "actions.npz"), actions=actions)
-    np.savez(os.path.join(episode_dir, "observations.npz"), observations=observations)
+# COMMENTED OUT - No longer used for dataset recording
+# def save_lerobot_episode(episode_dir, frames, actions, observations, fps=30):
+#     os.makedirs(episode_dir, exist_ok=True)
+#     # Save video (no cropping, save full frames)
+#     if frames:
+#         h, w, _ = frames[0].shape
+#         video_path = os.path.join(episode_dir, "rgb.mp4")
+#         out = cv2.VideoWriter(video_path, cv2.VideoWriter_fourcc(*'mp4v'), fps, (w, h))
+#         for frame in frames:
+#             # Ensure frame is not cropped or resized
+#             if frame.shape[0] == h and frame.shape[1] == w:
+#                 out.write(frame)
+#             else:
+#                 # If frame size changes, resize to original (should not happen)
+#                 out.write(cv2.resize(frame, (w, h)))
+#         out.release()
+#     # Save actions and observations as npz (lerobot format)
+#     np.savez(os.path.join(episode_dir, "actions.npz"), actions=actions)
+#     np.savez(os.path.join(episode_dir, "observations.npz"), observations=observations)
 
 def draw_robot_axes(frame, base_pixels, robot_name="robot", color=(0, 255, 0), axis_length=60):
     # Deprecated: Only draw_calc_axes is used for display.
@@ -486,7 +430,21 @@ def draw_calc_axes(frame, base_pixels, axis_length=60):
         cv2.putText(frame, "Z", (u_base, v_base - axis_length - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255,0,0), 1)
 
 if __name__ == "__main__":
-    device = Echo()
+    # Initialize Echo device with connection check
+    print("Initializing Echo device...")
+    try:
+        device = Echo()
+        # Test connection
+        test_data = device.read_pose_rad(dof_count=7, read_force_sensor=False)
+        if test_data is not None:
+            print("Echo device connected successfully!")
+        else:
+            print("Warning: Echo device may not be properly connected")
+    except Exception as e:
+        print(f"Error initializing Echo device: {e}")
+        print("Please check Echo device connection and try again.")
+        exit(1)
+    
     main_camera = RealSenseCamera(capture_frequency=30, width=1280, height=720)
     left_arm = UR3Teleop(ip=left_ip, base_pose=left_base_pose, lookahead_time=0.1, gain=200, binary_gripper_pose=binary_gripper_pose, gripper_config=gripper_config, use_gripper=True)
     right_arm = UR3Teleop(ip=right_ip, base_pose=right_base_pose, lookahead_time=0.1, gain=200, binary_gripper_pose=binary_gripper_pose, gripper_config=gripper_config, use_gripper=True)
@@ -495,9 +453,9 @@ if __name__ == "__main__":
     # left_arm.move_to_base_pose()
     # right_arm.move_to_base_pose()
 
-    # Set up YOLO and camera calibration for digital twin visualization
-    print("Setting up digital twin visualization...")
-    yolo_model, world_to_camera_matrix = setup_yolo_and_calibration(main_camera)
+    # Set up camera calibration for visualization
+    print("Setting up camera calibration...")
+    world_to_camera_matrix = setup_camera_calibration(main_camera)
     
     if world_to_camera_matrix is None:
         print("Error: Failed to set up camera calibration. Exiting.")
@@ -510,21 +468,44 @@ if __name__ == "__main__":
         [0, 0, 1]
     ])
 
-    # Set up dataset collection
-    dataset_root = "lerobot_dataset"
-    os.makedirs(dataset_root, exist_ok=True)
-    episode_idx = 0
+    # REALTIME SKELETON VISUALIZATION LOOP
+    print("Starting realtime skeleton visualization...")
+    print("Press 'q' to quit the visualization.")
+    
+    # Echo device functionality
+    # Flag to track if we're in fallback mode (no Echo data)
+    fallback_mode = False
+    consecutive_failures = 0
+    max_failures = 10  # Allow 10 consecutive failures before switching to fallback
+    
     while True:
-        frames = []
-        actions = []
-        observations = []
-        print(f"Starting episode {episode_idx}")
-        # Set task if needed
-        # data_collector.set_task(task="Take a core sample out of the box and put it on the red sheet")
-        for i in tqdm(range(1000)):
+        # Echo device reading
+        try:
             data_from_echo = device.read_pose_rad(dof_count=7, read_force_sensor=False)
             if data_from_echo is None:
+                consecutive_failures += 1
+                if consecutive_failures >= max_failures and not fallback_mode:
+                    print(f"Echo device not responding after {max_failures} attempts. Switching to fallback mode...")
+                    fallback_mode = True
+                elif not fallback_mode:
+                    print(f"No data received from Echo device, retrying... ({consecutive_failures}/{max_failures})")
+                time.sleep(0.1)  # Small delay before retry
                 continue
+            else:
+                consecutive_failures = 0  # Reset failure counter on success
+                fallback_mode = False
+        except Exception as e:
+            consecutive_failures += 1
+            if consecutive_failures >= max_failures and not fallback_mode:
+                print(f"Echo device error after {max_failures} attempts. Switching to fallback mode...")
+                fallback_mode = True
+            elif not fallback_mode:
+                print(f"Error reading from Echo device: {e} ({consecutive_failures}/{max_failures})")
+            time.sleep(0.1)  # Small delay before retry
+            continue
+            
+        # Provide teleoperation to robots
+        if not fallback_mode:
             provide_teleoperation(
                 left_arm,
                 right_arm,
@@ -532,102 +513,122 @@ if __name__ == "__main__":
                 right_base_pose,
                 data_from_echo,
             )
-            
-            # Capture frame
-            frame, depth_frame = main_camera.get_frame(depth=True)  # Get both color and depth frames
-            if frame is not None:
-                # !!! DIGITAL TWIN VISUALIZATION INTEGRATION !!!
+        else:
+            # In fallback mode, just continue to visualization without teleoperation
+            pass
+        
+        # Capture frame
+        frame, depth_frame = main_camera.get_frame(depth=True)  # Get both color and depth frames
+        if frame is not None:
+            # Project R1 base (0,0,0) and R2 base (1.1,0,0) to 2D pixel coordinates
+            try:
+                # R1 base at (0,0,0)
+                r1_base = np.array([0.0, 0.0, 0.0])
+                r1_pixels = project_to_2d(r1_base, camera_matrix, WORLD_TO_CAMERA_MATRIX, CAMERA_DIST_COEFFS)
                 
+                # R2 base at (1.1,0,0)
+                r2_base = np.array([1.1, 0.0, 0.0])
+                r2_pixels = project_to_2d(r2_base, camera_matrix, WORLD_TO_CAMERA_MATRIX, CAMERA_DIST_COEFFS)
+                
+                # Draw R1 base
+                if len(r1_pixels) > 0:
+                    u1, v1 = int(r1_pixels[0][0]), int(r1_pixels[0][1])
+                    if 0 <= u1 < frame.shape[1] and 0 <= v1 < frame.shape[0]:
+                        cv2.circle(frame, (u1, v1), 15, (0, 255, 0), 3)  # Green circle outline
+                        cv2.circle(frame, (u1, v1), 5, (0, 255, 0), -1)  # Green filled center
+                        cv2.putText(frame, "R1_BASE", (u1 + 20, v1), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+                        cv2.putText(frame, f"({u1},{v1})", (u1 + 20, v1 + 25), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
+                    else:
+                        print(f"R1 base ({u1},{v1}) outside frame bounds")
+                
+                # Draw R2 base
+                if len(r2_pixels) > 0:
+                    u2, v2 = int(r2_pixels[0][0]), int(r2_pixels[0][1])
+                    if 0 <= u2 < frame.shape[1] and 0 <= v2 < frame.shape[0]:
+                        cv2.circle(frame, (u2, v2), 15, (255, 0, 0), 3)  # Red circle outline
+                        cv2.circle(frame, (u2, v2), 5, (255, 0, 0), -1)  # Red filled center
+                        cv2.putText(frame, "R2_BASE", (u2 + 20, v2), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 0, 0), 2)
+                        cv2.putText(frame, f"({u2},{v2})", (u2 + 20, v2 + 25), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 0, 0), 1)
+                    else:
+                        print(f"R2 base ({u2},{v2}) outside frame bounds")
+                
+                # Get current joint states and gripper states from UR3 robots
                 try:
-                    # Get current joint angles and gripper positions
-                    left_joint_angles = left_arm.get_current_joint_angles() if hasattr(left_arm, 'get_current_joint_angles') else None
-                    right_joint_angles = right_arm.get_current_joint_angles() if hasattr(right_arm, 'get_current_joint_angles') else None
+                    # Get R1 (left arm) joint angles and gripper position
+                    r1_joint_angles = left_arm.get_current_joint_angles() if hasattr(left_arm, 'get_current_joint_angles') else None
+                    r1_gripper_position = left_arm.get_current_gripper_pose() if hasattr(left_arm, 'get_current_gripper_pose') else None
                     
-                    # Get current gripper positions
-                    left_gripper_position = left_arm.get_current_gripper_pose() if hasattr(left_arm, 'get_current_gripper_pose') else None
-                    right_gripper_position = right_arm.get_current_gripper_pose() if hasattr(right_arm, 'get_current_gripper_pose') else None
+                    # Get R2 (right arm) joint angles and gripper position
+                    r2_joint_angles = right_arm.get_current_joint_angles() if hasattr(right_arm, 'get_current_joint_angles') else None
+                    r2_gripper_position = right_arm.get_current_gripper_pose() if hasattr(right_arm, 'get_current_gripper_pose') else None
                     
-                    # Debug output for joint angles and gripper positions
-                    if os.environ.get('DEBUG_VISUALIZATION'):
-                        print(f"Left joint angles: {left_joint_angles}")
-                        print(f"Right joint angles: {right_joint_angles}")
-                        print(f"Left gripper position: {left_gripper_position}")
-                        print(f"Right gripper position: {right_gripper_position}")
-                        print(f"R1_BASE_PIXELS: {R1_BASE_PIXELS}")
-                        print(f"R2_BASE_PIXELS: {R2_BASE_PIXELS}")
+                    print(f"R1 Joints: {r1_joint_angles}")
+                    print(f"R1 Gripper: {r1_gripper_position}")
+                    print(f"R2 Joints: {r2_joint_angles}")
+                    print(f"R2 Gripper: {r2_gripper_position}")
                     
-                    # --- Draw R1 skeleton with gripper ---
-                    if left_joint_angles is not None:
-                        # Compute forward kinematics for R1 (including gripper)
-                        joint_positions_3d = forward_kinematics(left_joint_angles, left_gripper_position)
-                        
-                        # Project 3D joint positions to 2D pixel coordinates
-                        joints_2d = project_to_2d(np.array(joint_positions_3d), camera_matrix, WORLD_TO_CAMERA_MATRIX, CAMERA_DIST_COEFFS)
-                        
-                        # Draw R1 skeleton with gripper (using calculated base position)
-                        draw_robot_skeleton(frame, joints_2d, robot_name="r1", color=(0, 255, 0))
-                    
-                    # --- Draw R2 skeleton with gripper ---
-                    if right_joint_angles is not None:
-                        # Compute forward kinematics for R2 (including gripper)
-                        joint_positions_3d = forward_kinematics(right_joint_angles, right_gripper_position)
-                        
-                        # Project 3D joint positions to 2D pixel coordinates
-                        joints_2d = project_to_2d(np.array(joint_positions_3d), camera_matrix, WORLD_TO_CAMERA_MATRIX, CAMERA_DIST_COEFFS)
-                        
-                        # Draw R2 skeleton with gripper (using calculated base position)
-                        draw_robot_skeleton(frame, joints_2d, robot_name="r2", color=(0, 0, 255))
-                    
-                    # Draw static robot base markers (on top of skeletons)
-                    draw_static_robot_bases(frame)
-                    
-                    # Draw coordinate axes at R1 base for reference
-                    if R1_BASE_PIXELS is not None:
-                        draw_calc_axes(frame, R1_BASE_PIXELS, axis_length=60)
-                    
-                    # Add gripper state information to frame
-                    if left_gripper_position is not None:
-                        gripper_state = "OPEN" if left_gripper_position >= 128 else "CLOSED"
-                        gripper_text = f"R1 Gripper: {gripper_state} ({left_gripper_position}/255)"
-                        cv2.putText(frame, gripper_text, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
-                    
-                    if right_gripper_position is not None:
-                        gripper_state = "OPEN" if right_gripper_position >= 128 else "CLOSED"
-                        gripper_text = f"R2 Gripper: {gripper_state} ({right_gripper_position}/255)"
-                        cv2.putText(frame, gripper_text, (10, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
-                    
-
                 except Exception as e:
-                    print(f"Visualization error: {e}")
-                    # Add error message to frame
-                    cv2.putText(frame, f"Visualization Error: {str(e)[:50]}", (10, 30), 
-                               cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
-                    # Continue without visualization if there's an error
+                    print(f"Error getting robot states: {e}")
+                    r1_joint_angles = None
+                    r1_gripper_position = None
+                    r2_joint_angles = None
+                    r2_gripper_position = None
                 
-                frames.append(frame)  # Append annotated frame
-                # Show the frame live while recording
-                cv2.imshow("Digital Twin Recording", frame)
-                if cv2.waitKey(1) & 0xFF == ord('q'):
-                    print("Recording interrupted by user.")
-                    break
-            # Save action/observation (customize as needed for lerobot)
-            actions.append({
-                "left": data_from_echo[2],
-                "right": data_from_echo[3],
-            })
-            observations.append({
-                "left_joints": data_from_echo[0],
-                "right_joints": data_from_echo[1],
-            })
-            # Example: break on some condition or after N steps
-            # if some_stop_condition:
-            #     break
-        # Save episode in lerobot format
-        episode_dir = os.path.join(dataset_root, f"episode_{episode_idx:04d}")
-        save_lerobot_episode(episode_dir, frames, actions, observations)
-        episode_idx += 1
-        print(f"Saved episode {episode_idx}")
-        # Close the OpenCV window after each episode
-        cv2.destroyAllWindows()
-        # Optionally, break or continue for next episode
-        # break
+                # Draw R1 skeleton if joint angles are available
+                if r1_joint_angles is not None:
+                    # Compute forward kinematics for R1 (including gripper)
+                    r1_joint_positions_3d = forward_kinematics(r1_joint_angles, r1_gripper_position)
+                    
+                    # Project 3D joint positions to 2D pixel coordinates
+                    r1_joints_2d = project_to_2d(np.array(r1_joint_positions_3d), camera_matrix, WORLD_TO_CAMERA_MATRIX, CAMERA_DIST_COEFFS)
+                    
+                    # Draw R1 skeleton with gripper
+                    draw_robot_skeleton(frame, r1_joints_2d, robot_name="r1", color=(0, 255, 0))
+                    
+                    # Add gripper state information
+                    if r1_gripper_position is not None:
+                        # Use gripper configuration values: opened=5, closed=155
+                        gripper_state = "OPEN" if r1_gripper_position <= gripper_config["gripper_opened_pose"] else "CLOSED"
+                        gripper_text = f"R1 Gripper: {gripper_state} ({r1_gripper_position})"
+                        cv2.putText(frame, gripper_text, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+                
+                # Draw R2 skeleton if joint angles are available
+                if r2_joint_angles is not None:
+                    # Compute forward kinematics for R2 (including gripper) - relative to R2's own base
+                    r2_joint_positions_3d = forward_kinematics(r2_joint_angles, r2_gripper_position)
+                    
+                    # Transform R2 joint positions from R2's base coordinates to world coordinates
+                    # R2 is positioned at (1.1, 0, 0) in world coordinates
+                    r2_world_offset = np.array([1.1, 0.0, 0.0])
+                    r2_joint_positions_world = []
+                    for joint_pos in r2_joint_positions_3d:
+                        # Add world offset to each joint position
+                        world_pos = joint_pos + r2_world_offset
+                        r2_joint_positions_world.append(world_pos)
+                    
+                    # Project 3D joint positions to 2D pixel coordinates
+                    r2_joints_2d = project_to_2d(np.array(r2_joint_positions_world), camera_matrix, WORLD_TO_CAMERA_MATRIX, CAMERA_DIST_COEFFS)
+                    
+                    # Draw R2 skeleton with gripper
+                    draw_robot_skeleton(frame, r2_joints_2d, robot_name="r2", color=(0, 0, 255))
+                    
+                    # Add gripper state information
+                    if r2_gripper_position is not None:
+                        gripper_state = "OPEN" if r2_gripper_position >= 128 else "CLOSED"
+                        gripper_text = f"R2 Gripper: {gripper_state} ({r2_gripper_position}/255)"
+                        cv2.putText(frame, gripper_text, (10, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
+                        
+            except Exception as e:
+                print(f"Error projecting robot bases: {e}")
+                cv2.putText(frame, f"Base projection error: {str(e)[:30]}", (10, 30), 
+                           cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
+            
+            # Display the frame with robot bases
+            cv2.imshow("Camera Feed with Robot Bases", frame)
+            if cv2.waitKey(1) & 0xFF == ord('q'):
+                print("Camera feed stopped by user.")
+                break
+    
+    # Clean up
+    cv2.destroyAllWindows()
+    print("Realtime skeleton visualization ended.")

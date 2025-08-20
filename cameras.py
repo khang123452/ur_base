@@ -30,7 +30,7 @@ class RealSenseCamera:
         self.config = rs.config()
         # Enable the color stream from the camera with the specified resolution and frame rate.
         self.config.enable_stream(
-            rs.stream.color, width, height, rs.format.bgr8, capture_frequency
+            rs.stream.color, width, height, rs.format.rgb8, capture_frequency
         )
         self.config.enable_stream(rs.stream.depth, width, height, rs.format.z16, capture_frequency)
 
@@ -74,16 +74,16 @@ class RealSenseCamera:
         # # Update the last capture time to the current time.
         # self.last_capture_time = current_time
 
-        # convert RGB to BGR
-        rgb_image = cv2.cvtColor(rgb_image, cv2.COLOR_BGR2RGB)
+        # Convert RGB to BGR for OpenCV display
+        bgr_image = cv2.cvtColor(rgb_image, cv2.COLOR_RGB2BGR)
 
         if depth:
             depth_image = np.asanyarray(depth_frame.get_data())[..., np.newaxis]
             # image = np.concat([rgb_image, depth_image[..., np.newaxis]], axis=-1)
-            return rgb_image, depth_image
+            return bgr_image, depth_image
 
         # Return the captured frame as a NumPy array.
-        return rgb_image
+        return bgr_image
 
     def release(self):
         """
@@ -104,7 +104,7 @@ class WebCamera:
         ret, image = self.camera.read()
         if not ret:
             raise RuntimeError('Cannot read from the wrist camera')
-        image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        # cv2.VideoCapture returns BGR format, which is what we want for OpenCV display
         return image
     
     def release(self):

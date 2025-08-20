@@ -107,3 +107,8 @@ tmp/
 # Backup files
 *.bak
 *.backup 
+ 
+# Local datasets and large archives
+my_robot_dataset/
+temp_frames/
+*.zip
