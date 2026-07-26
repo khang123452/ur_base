@@ -8,7 +8,7 @@ import time
 import math  # Added for DH params
 from echo_teleoperation import Echo
 from ur_rtde import UR3Teleop
-from cameras import RealSenseCamera, WebCamera
+from cameras import RealSenseCamera
 # from data_utils import DataCollector  # COMMENTED OUT - No longer used for dataset recording
 import cv2
 import json
@@ -30,8 +30,18 @@ def check_opencv_gui():
 # Global variable to track GUI availability
 GUI_AVAILABLE = check_opencv_gui()
 frame_counter = 0  # Global frame counter for saving frames
+# =============================================================================
+# DATASET RECORDING CONTROL
+# =============================================================================
+# DATASET RECORDING CONTROL
+# =============================================================================
+# Set ENABLE_DATASET_RECORDING = False to completely disable dataset recording
+# When False: No data will be saved even if Echo device triggers collection
+# When True: Data will be saved to yolo_data/ folder when Echo device triggers collection
+ENABLE_DATASET_RECORDING = True
+
 # Dataset recording directories and counter
-DATASET_DIR = "lerobot_dataset"
+DATASET_DIR = "yolo_data"
 DATASET_COUNTER = 0
 # Dataset collection state
 DATASET_COLLECTION_ACTIVE = False
@@ -41,7 +51,7 @@ EPISODE_FRAMES = []
 EPISODE_ACTIONS = []
 EPISODE_OBSERVATIONS = []
 # Task instruction for current episode
-CURRENT_TASK = "Pick up the screwdriver with both hands"  # Default task, can be updated
+CURRENT_TASK = "Pick the cube and put it down"  # Default task, can be updated
 if not GUI_AVAILABLE:
     print("Warning: OpenCV GUI not available. Frames will be saved to files instead.")
     # Create dataset directory
@@ -70,7 +80,7 @@ CAMERA_DIST_COEFFS = np.array([0.171684148969008, -0.5443142184876578, 0.0, 0.0,
 
 # Camera position and orientation
 CAMERA_POSITION = np.array([0.51, -0.81, 0.97])  # Camera position in meters (measured)
-CAMERA_ROTATION_DOWN = -145 # Slightly adjusted rotation angle
+CAMERA_ROTATION_DOWN = -135 # Slightly adjusted rotation angle
 
 # --- World Coordinate System ---
 # r1_base is at (0, 0, 0.01), r2_base is at (1.1, 0, 0.01) (all in meters)
@@ -78,7 +88,7 @@ CAMERA_ROTATION_DOWN = -145 # Slightly adjusted rotation angle
 # --- Static Robot Base Pixel Coordinates --- COMMENTED OUT
 # # Pre-calculated pixel coordinates for robot bases (will be set during initialization)
 # R1_BASE_PIXELS = None  # (u, v) coordinates for r1_base
-# R2_BASE_PIXELS = None  # (u, v) coordinates for r2_base
+# R2_BASE_PIXELS = None  # (u, v) co/dev/ttyACM0ordinates for r2_base
 
 WORLD_TO_CAMERA_MATRIX = None  # Will be calculated during initialization
 
@@ -86,14 +96,15 @@ WORLD_TO_CAMERA_MATRIX = None  # Will be calculated during initialization
 left_ip = "192.168.88.40"   # IP address for the left arm
 right_ip = "192.168.88.56"  # IP address for the right arm
 
-left_base_pose = np.array([ 3.23574088e-04, -1.57290537e+00, -1.58544141e+00,  3.14212418e+00,
-       -1.57093221e+00,  5.12081207e+02])
-right_base_pose = np.array([ 1.51188497e-03, -1.56197960e+00,  1.58790112e+00,  9.43231583e-03,
-        1.57371533e+00,  3.14157772e+00])
+left_base_pose = np.array([ 1.12726621e-03, -1.59727937e+00, -1.59664518e+00,  3.13690615e+00,
+       -1.57519609e+00, -3.03760177e+00])
+
+right_base_pose = np.array([ 1.42724637e-03, -1.56209928e+00,  1.58802128e+00,  9.54020023e-03,
+        1.57366729e+00, -3.09566480e+00])
 
 binary_gripper_pose = True
 gripper_config = {
-    "gripper_opened_pose": 5,
+    "gripper_opened_pose": 0,
     "gripper_closed_pose": 155,
     "gripper_pose_threshold": 150
 }
@@ -474,7 +485,6 @@ def provide_teleoperation(
     data_from_echo,
     data_collector=None,  # COMMENTED OUT - No longer used for dataset recording
     main_camera=None,
-    wrist_camera=None,
 ):
     if data_from_echo is None:
         return None
@@ -544,9 +554,9 @@ def draw_calc_axes(frame, base_pixels, axis_length=60):
         cv2.arrowedLine(frame, (u_base, v_base), (u_base, v_base - axis_length), (255, 0, 0), 2, tipLength=0.2)
         cv2.putText(frame, "Z", (u_base, v_base - axis_length - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255,0,0), 1)
 
-def save_lerobot_episode(episode_num, frames, actions, observations, fps=30):
+def save_yolo_episode(episode_num, frames, actions, observations, fps=6):
     """
-    Save episode data in LeRobot format.
+    Save episode data in YOLO format with organized folder structure.
     
     Args:
         episode_num: Episode number
@@ -558,39 +568,44 @@ def save_lerobot_episode(episode_num, frames, actions, observations, fps=30):
     try:
         # Create episode directory
         episode_dir = os.path.join(DATASET_DIR, f"episode_{episode_num:06d}")
+        raw_images_dir = os.path.join(episode_dir, "raw_images")
+        skeleton_images_dir = os.path.join(episode_dir, "skeleton_images")
+        data_dir = os.path.join(episode_dir, "data")
+        
         os.makedirs(episode_dir, exist_ok=True)
+        os.makedirs(raw_images_dir, exist_ok=True)
+        os.makedirs(skeleton_images_dir, exist_ok=True)
+        os.makedirs(data_dir, exist_ok=True)
         
-        # Save video (main camera frames)
-        if frames:
-            h, w, _ = frames[0].shape
-            video_path = os.path.join(episode_dir, "rgb.mp4")
-            out = cv2.VideoWriter(video_path, cv2.VideoWriter_fourcc(*'mp4v'), fps, (w, h))
-            for frame in frames:
-                out.write(frame)
-            out.release()
-            print(f"Saved video: {video_path}")
+
         
-        # Save actions and observations as npz (LeRobot format)
+        # Save actions and states as numpy arrays
         if actions:
             actions_array = np.array(actions, dtype=np.float32)
-            np.savez(os.path.join(episode_dir, "actions.npz"), actions=actions_array)
-            print(f"Saved actions: {episode_dir}/actions.npz")
+            np.save(os.path.join(data_dir, "actions.npy"), actions_array)
+            print(f"Saved actions: {data_dir}/actions.npy")
         
         if observations:
-            # Extract observation components
-            third_person_images = np.array([obs['image_third_person'] for obs in observations], dtype=np.uint8)
-            wrist_1_images = np.array([obs['image_wrist_1'] for obs in observations], dtype=np.uint8)
-            wrist_2_images = np.array([obs['image_wrist_2'] for obs in observations], dtype=np.uint8)
+            # Extract and save states
             states = np.array([obs['state'] for obs in observations], dtype=np.float32)
+            np.save(os.path.join(data_dir, "states.npy"), states)
             
-            np.savez(
-                os.path.join(episode_dir, "observations.npz"),
-                image_third_person=third_person_images,
-                image_wrist_1=wrist_1_images,
-                image_wrist_2=wrist_2_images,
-                state=states
-            )
-            print(f"Saved observations: {episode_dir}/observations.npz")
+            # Save frame metadata with paths and skeleton coordinates
+            frame_metadata = []
+            for i, obs in enumerate(observations):
+                frame_info = {
+                    'frame_number': i,
+                    'raw_image_path': obs['raw_image_path'],
+                    'skeleton_image_path': obs['skeleton_image_path'],
+                    'state': obs['state'].tolist(),
+                    'skeleton_pixels': obs.get('skeleton_pixels', {})
+                }
+                frame_metadata.append(frame_info)
+            
+            # Save frame metadata as JSON
+            with open(os.path.join(data_dir, "frame_metadata.json"), "w") as f:
+                json.dump(frame_metadata, f, indent=2)
+            print(f"Saved frame metadata: {data_dir}/frame_metadata.json")
         
         # Save episode metadata
         metadata = {
@@ -598,13 +613,26 @@ def save_lerobot_episode(episode_num, frames, actions, observations, fps=30):
             "num_frames": len(frames),
             "task_instruction": CURRENT_TASK,
             "fps": fps,
-            "timestamp": time.time()
+            "timestamp": time.time(),
+            "camera_resolution": f"{frames[0].shape[1]}x{frames[0].shape[0]}" if frames else "unknown",
+            "robot_arms": ["left_arm", "right_arm"],
+            "state_dimension": 14,  # 6 joints + 1 gripper for each arm
+            "skeleton_points": {
+                "r1_joints": 7,  # 6 joints + 1 gripper
+                "r2_joints": 7,  # 6 joints + 1 gripper
+                "r1_base": 1,    # base position
+                "r2_base": 1     # base position
+            }
         }
         
         with open(os.path.join(episode_dir, "metadata.json"), "w") as f:
             json.dump(metadata, f, indent=2)
         
         print(f"Episode {episode_num} saved successfully with {len(frames)} frames")
+        print(f"Data structure: {episode_dir}/")
+        print(f"  ├── raw_images/ (raw camera frames)")
+        print(f"  ├── skeleton_images/ (frames with robot visualization)")
+        print(f"  └── data/ (joint angles, gripper states, metadata)")
         
     except Exception as e:
         print(f"Error saving episode {episode_num}: {e}")
@@ -625,22 +653,7 @@ if __name__ == "__main__":
         print("Please check Echo device connection and try again.")
         exit(1)
     
-    main_camera = RealSenseCamera(capture_frequency=30, width=1280, height=720)
-    
-    # Initialize wrist cameras (adjust camera IDs as needed)
-    try:
-        left_wrist_camera = WebCamera(camera_id=2)  # Adjust ID based on your setup
-        print("Left wrist camera initialized successfully")
-    except Exception as e:
-        print(f"Warning: Could not initialize left wrist camera: {e}")
-        left_wrist_camera = None
-    
-    try:
-        right_wrist_camera = WebCamera(camera_id=4)  # Adjust ID based on your setup
-        print("Right wrist camera initialized successfully")
-    except Exception as e:
-        print(f"Warning: Could not initialize right wrist camera: {e}")
-        right_wrist_camera = None
+    main_camera = RealSenseCamera(capture_frequency=6, width=1280, height=720)
     
     left_arm = UR3Teleop(ip=left_ip, base_pose=left_base_pose, lookahead_time=0.1, gain=200, binary_gripper_pose=binary_gripper_pose, gripper_config=gripper_config, use_gripper=True)
     right_arm = UR3Teleop(ip=right_ip, base_pose=right_base_pose, lookahead_time=0.1, gain=200, binary_gripper_pose=binary_gripper_pose, gripper_config=gripper_config, use_gripper=True)
@@ -666,6 +679,13 @@ if __name__ == "__main__":
 
     # REALTIME SKELETON VISUALIZATION LOOP
     print("Starting realtime skeleton visualization...")
+    print(f"Dataset recording: {'ENABLED' if ENABLE_DATASET_RECORDING else 'DISABLED'}")
+    if ENABLE_DATASET_RECORDING:
+        print(f"Data will be saved to: {DATASET_DIR}/")
+        print("  ├── episode_XXXXXX/")
+        print("  │   ├── raw_images/ (raw camera frames)")
+        print("  │   ├── skeleton_images/ (frames with robot visualization)")
+        print("  │   └── data/ (joint angles, gripper states, metadata)")
     if GUI_AVAILABLE:
         print("Press 'q' to quit the visualization.")
     else:
@@ -719,7 +739,7 @@ if __name__ == "__main__":
                 print(f"Dataset collection STOPPED - Episode {CURRENT_EPISODE} with {len(EPISODE_FRAMES)} frames")
                 # Save episode data
                 if len(EPISODE_FRAMES) > 0:
-                    save_lerobot_episode(CURRENT_EPISODE, EPISODE_FRAMES, EPISODE_ACTIONS, EPISODE_OBSERVATIONS)
+                    save_yolo_episode(CURRENT_EPISODE, EPISODE_FRAMES, EPISODE_ACTIONS, EPISODE_OBSERVATIONS)
             
         # Provide teleoperation to robots
         if not fallback_mode:
@@ -737,22 +757,21 @@ if __name__ == "__main__":
         # Capture frames from all cameras
         frame, depth_frame = main_camera.get_frame(depth=True)  # Get both color and depth frames
         
-        # Capture wrist camera frames
-        left_wrist_frame = None
-        right_wrist_frame = None
-        if left_wrist_camera is not None:
-            try:
-                left_wrist_frame = left_wrist_camera.get_frame()
-            except Exception as e:
-                print(f"Error reading left wrist camera: {e}")
-        
-        if right_wrist_camera is not None:
-            try:
-                right_wrist_frame = right_wrist_camera.get_frame()
-            except Exception as e:
-                print(f"Error reading right wrist camera: {e}")
-        
         if frame is not None:
+            # Save raw image immediately after capture (before any visualization)
+            if DATASET_COLLECTION_ACTIVE and ENABLE_DATASET_RECORDING:
+                try:
+                    # Create episode directories if they don't exist
+                    episode_dir = os.path.join(DATASET_DIR, f"episode_{CURRENT_EPISODE:06d}")
+                    raw_images_dir = os.path.join(episode_dir, "raw_images")
+                    os.makedirs(raw_images_dir, exist_ok=True)
+                    
+                    # Save raw image (original frame without any visualization)
+                    raw_image_path = os.path.join(raw_images_dir, f"frame_{len(EPISODE_FRAMES):06d}.jpg")
+                    cv2.imwrite(raw_image_path, frame)
+                except Exception as e:
+                    print(f"Error saving raw image: {e}")
+            
             # Prepare holders for dataset metadata
             r1_pixels = None
             r2_pixels = None
@@ -860,21 +879,20 @@ if __name__ == "__main__":
                 cv2.putText(frame, f"Base projection error: {str(e)[:30]}", (10, 30), 
                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
             
-            # Collect episode data if collection is active
-            if DATASET_COLLECTION_ACTIVE:
+            # Collect episode data if collection is active and recording is enabled
+            if DATASET_COLLECTION_ACTIVE and ENABLE_DATASET_RECORDING:
                 try:
-                    # Resize images to required dimensions
-                    # Main camera: resize to (480, 640, 3)
-                    main_img_resized = cv2.resize(frame, (640, 480))
+                    # Create episode directories if they don't exist
+                    episode_dir = os.path.join(DATASET_DIR, f"episode_{CURRENT_EPISODE:06d}")
+                    skeleton_images_dir = os.path.join(episode_dir, "skeleton_images")
+                    data_dir = os.path.join(episode_dir, "data")
                     
-                    # Wrist cameras: resize to (240, 320, 3) if available
-                    wrist_1_img = np.zeros((240, 320, 3), dtype=np.uint8)
-                    wrist_2_img = np.zeros((240, 320, 3), dtype=np.uint8)
+                    os.makedirs(skeleton_images_dir, exist_ok=True)
+                    os.makedirs(data_dir, exist_ok=True)
                     
-                    if left_wrist_frame is not None:
-                        wrist_1_img = cv2.resize(left_wrist_frame, (320, 240))
-                    if right_wrist_frame is not None:
-                        wrist_2_img = cv2.resize(right_wrist_frame, (320, 240))
+                    # Save skeleton image (frame with robot visualization)
+                    skeleton_image_path = os.path.join(skeleton_images_dir, f"frame_{len(EPISODE_FRAMES):06d}.jpg")
+                    cv2.imwrite(skeleton_image_path, frame)
                     
                     # Prepare state array: 6 joints + 1 gripper for each arm (14 total)
                     state = np.zeros(14, dtype=np.float32)
@@ -891,13 +909,40 @@ if __name__ == "__main__":
                     action = np.zeros(14, dtype=np.float32)
                     
                     # Store episode data
-                    EPISODE_FRAMES.append(main_img_resized)
+                    EPISODE_FRAMES.append(frame)
                     EPISODE_ACTIONS.append(action)
+                    
+                    # Prepare skeleton pixel coordinates
+                    skeleton_data = {}
+                    
+                    # Add R1 skeleton points if available
+                    if r1_joints_2d is not None and len(r1_joints_2d) > 0:
+                        skeleton_data['r1_skeleton_pixels'] = r1_joints_2d.tolist()
+                    else:
+                        skeleton_data['r1_skeleton_pixels'] = []
+                    
+                    # Add R2 skeleton points if available
+                    if r2_joints_2d is not None and len(r2_joints_2d) > 0:
+                        skeleton_data['r2_skeleton_pixels'] = r2_joints_2d.tolist()
+                    else:
+                        skeleton_data['r2_skeleton_pixels'] = []
+                    
+                    # Add robot base pixel coordinates
+                    if r1_pixels is not None and len(r1_pixels) > 0:
+                        skeleton_data['r1_base_pixels'] = r1_pixels.tolist()
+                    else:
+                        skeleton_data['r1_base_pixels'] = []
+                    
+                    if r2_pixels is not None and len(r2_pixels) > 0:
+                        skeleton_data['r2_base_pixels'] = r2_pixels.tolist()
+                    else:
+                        skeleton_data['r2_base_pixels'] = []
+                    
                     EPISODE_OBSERVATIONS.append({
-                        'image_third_person': main_img_resized,
-                        'image_wrist_1': wrist_1_img,
-                        'image_wrist_2': wrist_2_img,
-                        'state': state
+                        'raw_image_path': raw_image_path,
+                        'skeleton_image_path': skeleton_image_path,
+                        'state': state,
+                        'skeleton_pixels': skeleton_data
                     })
                     
                     DATASET_COUNTER += 1
@@ -910,12 +955,7 @@ if __name__ == "__main__":
                 # Main camera with robot visualization
                 cv2.imshow("Main Camera - Robot Visualization", frame)
                 
-                # Display wrist cameras if available
-                if left_wrist_frame is not None:
-                    cv2.imshow("Left Wrist Camera", left_wrist_frame)
-                
-                if right_wrist_frame is not None:
-                    cv2.imshow("Right Wrist Camera", right_wrist_frame)
+
                 
                 # Check for quit key
                 if cv2.waitKey(1) & 0xFF == ord('q'):
@@ -934,8 +974,4 @@ if __name__ == "__main__":
     
     # Clean up
     cv2.destroyAllWindows()
-    if left_wrist_camera is not None:
-        left_wrist_camera.release()
-    if right_wrist_camera is not None:
-        right_wrist_camera.release()
     print("Realtime skeleton visualization ended.")

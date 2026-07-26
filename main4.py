@@ -37,7 +37,7 @@ def check_opencv_gui():
 GUI_AVAILABLE = check_opencv_gui()
 frame_counter = 0  # Global frame counter for saving frames
 # Dataset recording directories and counter
-DATASET_DIR = "my_robot_dataset"
+DATASET_DIR = "dataset_040925"
 DATASET_COUNTER = 0
 # Dataset collection state
 DATASET_COLLECTION_ACTIVE = False
